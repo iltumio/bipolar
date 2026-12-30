@@ -6,30 +6,21 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const GH: &str = "/usr/bin/gh";
+pub(crate) const GH: &str = "/usr/bin/gh";
 
 fn effective(key: &str, global: Option<&Path>) -> Result<String> {
-    let mut command = Command::new("git");
-    command.args(["config", "--get", key]);
-    if let Some(path) = global {
-        command.env("GIT_CONFIG_GLOBAL", path);
-    }
-    let output = command.output()?;
-    ensure!(
-        output.status.success() || output.status.code() == Some(1),
-        "Cannot read effective Git configuration"
-    );
-    let val = String::from_utf8(output.stdout)?.trim().to_owned();
+    let cwd = std::env::current_dir()?;
+    let val = crate::config::effective_value(&cwd, global, key)?;
     if !val.is_empty() {
         return Ok(val);
     }
     // If current working directory is not inside a .git repository yet, Git's `includeIf.gitdir:`
     // does not activate. Fall back to matching the current directory against registered folder scopes.
-    if let Ok(cwd) = std::env::current_dir()
-        && let Ok(store) = crate::config::Store::discover(global.map(Path::to_path_buf))
-        && let Ok(Some(scope)) = store.matching_scope(&cwd)
-    {
-        return crate::config::value(&scope.file, key);
+    if !crate::config::is_repository(&cwd, global)? {
+        let store = crate::config::Store::discover(global.map(Path::to_path_buf))?;
+        if let Some(scope) = store.matching_scope(&cwd)? {
+            return crate::config::value(&scope.file, key);
+        }
     }
     Ok(String::new())
 }
