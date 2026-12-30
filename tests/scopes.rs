@@ -219,3 +219,153 @@ fn nested_scope_precedence_is_automatic_even_when_parent_added_after_child() {
     git(&parent_repo, &["init"]);
     assert_eq!(effective(&store, &parent_repo, "user.name"), "Parent");
 }
+
+#[test]
+fn missing_profile_does_not_replace_a_good_backup() {
+    let (temp, store) = fixture();
+    let bundle = temp.path().join("backup.json");
+    fs::write(&bundle, "old backup").unwrap();
+    fs::write(
+        &store.global,
+        "[includeIf \"gitdir:~/work/\"]\npath = missing.gitconfig\n",
+    )
+    .unwrap();
+    let error = store.export_backup(&bundle).unwrap_err();
+    assert!(error.to_string().contains("missing.gitconfig"));
+    assert_eq!(fs::read_to_string(bundle).unwrap(), "old backup");
+}
+
+#[test]
+fn failed_restore_reverts_updated_and_new_profiles() {
+    let (temp, store) = fixture();
+    let root = temp.path();
+    let bundle = root.join("backup.json");
+    fs::write(
+        &bundle,
+        r#"{"version":1,"source_home":"/demo","profiles":[
+        {"folder":"~/one","file":"~/one/.gitconfig","config_content":"[user]\nname = Changed\n"},
+        {"folder":"~/two","file":"~/two/.gitconfig","config_content":"[user]\nname = New\n"},
+        {"folder":"~/blocked","file":"~/shared/config","config_content":"[user]\nname = Third\n"}
+    ]}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("one")).unwrap();
+    fs::write(root.join("one/.gitconfig"), "[user]\nname = Original\n").unwrap();
+    let plan = store.plan_restore(&bundle).unwrap();
+    fs::write(root.join("blocked"), "occupied").unwrap();
+    assert!(store.apply_restore(&plan).is_err());
+    assert_eq!(
+        fs::read_to_string(root.join("one/.gitconfig")).unwrap(),
+        "[user]\nname = Original\n"
+    );
+    assert!(!root.join("two/.gitconfig").exists());
+    assert!(!store.global.exists());
+}
+
+#[test]
+fn restore_keeps_every_safety_copy_in_a_shared_directory() {
+    let (temp, store) = fixture();
+    let mut global = String::new();
+    for i in 0..6 {
+        global.push_str(&format!(
+            "[includeIf \"gitdir:~/project{i}/\"]\npath = profile{i}\n"
+        ));
+        fs::write(
+            temp.path().join(format!("profile{i}")),
+            "[user]\nname = Saved\n",
+        )
+        .unwrap();
+    }
+    fs::write(&store.global, global).unwrap();
+    let bundle = temp.path().join("backup.json");
+    store.export_backup(&bundle).unwrap();
+    for i in 0..6 {
+        fs::write(
+            temp.path().join(format!("profile{i}")),
+            format!("[user]\nname = Current{i}\n"),
+        )
+        .unwrap();
+    }
+    let backups = store
+        .apply_restore(&store.plan_restore(&bundle).unwrap())
+        .unwrap();
+    assert_eq!(backups.len(), 6);
+    for (i, path) in backups.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("[user]\nname = Current{i}\n")
+        );
+    }
+}
+
+#[test]
+fn restore_rolls_back_after_a_late_rename_failure() {
+    let (temp, store) = fixture();
+    let root = temp.path();
+    let bundle = root.join("backup.json");
+    // Creating the third folder makes its planned file path a directory.
+    fs::write(
+        &bundle,
+        r#"{"version":1,"source_home":"/demo","profiles":[
+        {"folder":"~/one","file":"~/first","config_content":"[user]\nname = Changed\n"},
+        {"folder":"~/two","file":"~/second","config_content":"[user]\nname = New\n"},
+        {"folder":"~/three","file":"~/three","config_content":"[user]\nname = Third\n"}
+    ]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("first"), "[user]\nname = Original\n").unwrap();
+    let plan = store.plan_restore(&bundle).unwrap();
+    let error = store.apply_restore(&plan).unwrap_err();
+    assert!(error.to_string().contains("rolled back"));
+    assert_eq!(
+        fs::read_to_string(root.join("first")).unwrap(),
+        "[user]\nname = Original\n"
+    );
+    assert!(!root.join("second").exists());
+    assert!(!store.global.exists());
+}
+
+#[test]
+fn adding_a_parent_preserves_all_child_includes_in_order() {
+    let (temp, store) = fixture();
+    let parent = temp.path().join("work");
+    let child = parent.join("team");
+    fs::create_dir_all(&child).unwrap();
+    git(&child, &["init"]);
+    fs::write(
+        temp.path().join("first"),
+        "[user]\nname = Team\nemail = old@example.com\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("second"),
+        "[user]\nemail = team@example.com\n",
+    )
+    .unwrap();
+    let global = format!(
+        "[includeIf \"gitdir:{}/\"]\npath = first\npath = second\n",
+        child.display()
+    );
+    fs::write(&store.global, &global).unwrap();
+    store
+        .apply(&store.plan(&parent, &changes("Parent")).unwrap())
+        .unwrap();
+    assert_eq!(effective(&store, &child, "user.name"), "Team");
+    assert_eq!(effective(&store, &child, "user.email"), "team@example.com");
+    assert_eq!(store.scopes().unwrap().len(), 3);
+
+    let bundle = temp.path().join("backup.json");
+    fs::write(
+        &bundle,
+        r#"{"version":1,"source_home":"/demo","profiles":[
+        {"folder":"~/work","file":"~/work/.gitconfig","config_content":"[user]\nname = Parent\n"}
+    ]}"#,
+    )
+    .unwrap();
+    fs::write(&store.global, global).unwrap();
+    store
+        .apply_restore(&store.plan_restore(&bundle).unwrap())
+        .unwrap();
+    assert_eq!(effective(&store, &child, "user.name"), "Team");
+    assert_eq!(effective(&store, &child, "user.email"), "team@example.com");
+}

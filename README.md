@@ -96,15 +96,29 @@ bipolar set ~/projects/work \
   --signing-key ~/.ssh/id_ed25519_work.pub --gpg-sign true \
   --set gpg.format=ssh --ssh-key ~/.ssh/id_ed25519_work
 
+# Override inherited signing, then return to the inherited setting.
+bipolar set ~/projects/work --gpg-sign false
+bipolar set ~/projects/work --gpg-sign inherit
+
 # Any additional Git setting can be added through the CLI.
 bipolar set ~/projects/work --set pull.rebase=true
 
 # See the effective settings and their source files inside a repository or folder.
 bipolar inspect ~/projects/work/my-repository
 
+# Diagnose the current directory or a specific checkout without contacting GitHub.
+bipolar doctor
+bipolar doctor ~/projects/work/my-repository
+
 # Remove only the include; retain the profile file.
 bipolar remove ~/projects/work
 ```
+
+`doctor` reports the Git identity, signing status, GitHub authentication mode and
+which launcher is active on `PATH`. It flags missing profiles, multiple includes
+for one folder, and launcher conflicts. Outside a repository it shows the matching
+folder profile when available. Diagnostics run locally and never request tokens.
+Warnings are informational. A configuration read error exits with a nonzero status.
 
 A new profile produces a folder `.gitconfig` and a global entry like:
 
@@ -119,7 +133,7 @@ The GPUI desktop app provides:
 
 - A responsive sidebar and editor for browsing and creating folder profiles
 - Native folder and key pickers (plus manual path input)
-- Commit identity (`user.name`, `user.email`) and commit signing (`commit.gpgSign`, GPG `openpgp` or SSH `ssh` format, `user.signingKey`)
+- Commit identity (`user.name`, `user.email`) and commit signing (Inherit, Enabled or Disabled for `commit.gpgSign`, GPG `openpgp` or SSH `ssh` format, `user.signingKey`)
 - Dedicated SSH key configuration (`core.sshCommand`) and Git HTTPS credential helper toggle (`credential.helper`)
 - GitHub authentication mode selection (`Inherit`, `Personal Login`, `GitHub App`)
 - One-click `gh` shim installation and conflict replacement (`~/.local/bin/gh`)
@@ -142,6 +156,9 @@ bipolar restore ~/bipolar-backup.json --dry-run
 # Restore profiles and register global includes (alias: bipolar import)
 bipolar restore ~/bipolar-backup.json
 ```
+
+If any registered profile file is missing, export stops and leaves the destination
+untouched. Check `bipolar doctor` for missing files before retrying.
 
 In the desktop app, use the **Backup…** and **Restore…** buttons in the header bar. Restoring always displays the before/after configuration diff preview before writing any files.
 
@@ -230,7 +247,16 @@ The app honors an explicit `--config FILE`, then `$GIT_CONFIG_GLOBAL`; otherwise
 bipolar --config /tmp/demo.gitconfig set /tmp/example --name Demo --dry-run
 ```
 
-Before writes, existing files get private `.bipolar-backup-*` copies beside them. Preview detects changes made before saving. Writes use temporary files and atomic renames under an application lock; if global registration fails, the profile is restored. This is not a crash-atomic transaction across two files. External tools do not participate in the application's lock. Keep backups for recovery and remove them when no longer needed:
+Bipolar checks for changes since preview and creates private `.bipolar-backup-*`
+copies beside existing files. It writes through temporary files and atomic renames
+under an application lock. If a write fails during save or restore, Bipolar attempts
+to undo file changes in reverse order and reports any rollback failures. Newly
+created directories may remain. A crash can still interrupt a multi-file operation,
+and external tools do not use the application lock.
+
+Automatic cleanup usually retains five backups per directory. It keeps all copies
+created by the current operation, even when there are more than five. To remove
+backups manually, run the following command.
 
 ```sh
 bipolar clean-backups

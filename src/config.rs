@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     fs::OpenOptions,
     io::Write,
@@ -81,6 +82,37 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn git_at(path: &Path, global: Option<&Path>) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(path);
+    if let Some(global) = global {
+        command.env("GIT_CONFIG_GLOBAL", global);
+    }
+    command
+}
+
+pub fn is_repository(path: &Path, global: Option<&Path>) -> Result<bool> {
+    let output = git_at(path, global)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .context("Cannot run git rev-parse")?;
+    Ok(output.status.success())
+}
+
+pub(crate) fn effective_value(path: &Path, global: Option<&Path>, key: &str) -> Result<String> {
+    let mut command = git_at(path, global);
+    command.arg("config");
+    if key == "commit.gpgSign" {
+        command.arg("--type=bool");
+    }
+    let output = command.args(["--get", key]).output()?;
+    ensure!(
+        output.status.success() || output.status.code() == Some(1),
+        "Cannot read effective Git configuration for {key}"
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
 fn git_config(file: &Path, args: &[&str]) -> Result<std::process::Output> {
     Command::new("git")
         .arg("config")
@@ -90,6 +122,67 @@ fn git_config(file: &Path, args: &[&str]) -> Result<std::process::Output> {
         .args(args)
         .output()
         .context("Cannot run git config")
+}
+
+/// Read the scalar settings used by the profile list and editor in one Git invocation.
+/// Git normalizes section and key names and emits repeated values in precedence order.
+#[derive(Default)]
+pub(crate) struct ProfileValues(HashMap<String, String>);
+
+impl ProfileValues {
+    pub(crate) fn read(file: &Path) -> Result<Self> {
+        if !file.try_exists()? {
+            return Ok(Self::default());
+        }
+        let out = git_config(
+            file,
+            &[
+                "--null",
+                "--get-regexp",
+                r"^(user\.(name|email|signingkey)|github\.(authmode|user|appid|installationid|privatekey)|core\.sshcommand|credential\.helper|gpg\.format)$",
+            ],
+        )?;
+        ensure!(
+            out.status.success() || out.status.code() == Some(1),
+            "Invalid Git config {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut values = HashMap::new();
+        for entry in out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let entry = std::str::from_utf8(entry)?;
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            values.insert(key.to_owned(), value.to_owned());
+        }
+        Ok(Self(values))
+    }
+
+    pub(crate) fn get(&self, key: &str) -> &str {
+        self.0
+            .get(&key.to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) fn profile_signing(file: &Path) -> Result<Option<bool>> {
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    let out = git_config(file, &["--type=bool", "--get", "commit.gpgSign"])?;
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    ensure!(
+        out.status.success(),
+        "Invalid commit.gpgSign in {}",
+        file.display()
+    );
+    Ok(Some(out.stdout == b"true\n"))
 }
 
 pub fn value(file: &Path, key: &str) -> Result<String> {
@@ -147,7 +240,43 @@ fn edit(original: Option<&[u8]>, changes: &[(String, Option<String>)]) -> Result
     Ok(fs::read(tmp.path())?)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+fn register_scope(
+    original: Option<&[u8]>,
+    scopes: &[Scope],
+    folder: &Path,
+    condition: &str,
+    file: &Path,
+) -> Result<Vec<u8>> {
+    let descendants: Vec<_> = scopes
+        .iter()
+        .filter(|scope| {
+            let child = fs::canonicalize(&scope.folder).unwrap_or_else(|_| scope.folder.clone());
+            child != folder && child.starts_with(folder)
+        })
+        .collect();
+    let mut removed = HashSet::new();
+    let mut changes = Vec::new();
+    for child in &descendants {
+        if removed.insert(&child.condition) {
+            changes.push((format!("includeIf.{}.path", child.condition), None));
+        }
+    }
+    changes.push((
+        format!("includeIf.{condition}.path"),
+        Some(file.to_string_lossy().into_owned()),
+    ));
+    let mut global = edit(original, &changes)?;
+    // Generate independent blocks so Git cannot merge repeated conditions or
+    // reorder interleaved child paths. Git still handles quoting and escaping.
+    for child in descendants {
+        let key = format!("includeIf.{}.path", child.condition);
+        let path = child.file.to_string_lossy().into_owned();
+        global.extend(edit(None, &[(key, Some(path))])?);
+    }
+    Ok(global)
+}
+
+fn persist_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("Path has no parent")?;
     fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
@@ -159,11 +288,65 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
-    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
-fn prune_backups_in_dir(dir: &Path, keep: usize) -> Result<usize> {
+fn sync_parent(path: &Path) -> Result<()> {
+    fs::File::open(path.parent().context("Path has no parent")?)?.sync_all()?;
+    Ok(())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    persist_file(path, bytes)?;
+    sync_parent(path)
+}
+
+struct FileChange<'a> {
+    path: &'a Path,
+    before: Option<&'a [u8]>,
+    after: &'a [u8],
+}
+
+fn write_batch(changes: &[FileChange<'_>]) -> Result<()> {
+    let mut committed = 0;
+    for change in changes {
+        let result = persist_file(change.path, change.after).and_then(|()| {
+            // The rename is visible even if syncing the directory fails.
+            committed += 1;
+            sync_parent(change.path)
+        });
+        if let Err(error) = result {
+            let mut failed = Vec::new();
+            for previous in changes[..committed].iter().rev() {
+                let rollback = match previous.before {
+                    Some(bytes) => atomic_write(previous.path, bytes),
+                    None => fs::remove_file(previous.path)
+                        .map_err(Into::into)
+                        .and_then(|()| sync_parent(previous.path)),
+                };
+                if let Err(reason) = rollback {
+                    failed.push(format!("{}: {reason:#}", previous.path.display()));
+                }
+            }
+            if !failed.is_empty() {
+                bail!(
+                    "Cannot write {}: {error:#}. Recover from backups. Rollback failed for {}",
+                    change.path.display(),
+                    failed.join(", ")
+                );
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "Cannot write {}. File changes rolled back",
+                    change.path.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+fn prune_backups_in_dir(dir: &Path, keep: usize, protected: &HashSet<&Path>) -> Result<usize> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(0);
     };
@@ -182,14 +365,27 @@ fn prune_backups_in_dir(dir: &Path, keep: usize) -> Result<usize> {
     if backups.len() <= keep {
         return Ok(0);
     }
-    backups.sort_by_key(|b| std::cmp::Reverse(b.0));
+    backups.sort_by_key(|(mtime, path)| {
+        (
+            !protected.contains(path.as_path()),
+            std::cmp::Reverse(*mtime),
+        )
+    });
     let mut removed = 0;
     for (_, path) in backups.into_iter().skip(keep) {
-        if fs::remove_file(path).is_ok() {
+        if !protected.contains(path.as_path()) && fs::remove_file(path).is_ok() {
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+fn rotate_backups(created: &[PathBuf]) {
+    let protected: HashSet<_> = created.iter().map(PathBuf::as_path).collect();
+    let directories: HashSet<_> = created.iter().filter_map(|path| path.parent()).collect();
+    for dir in directories {
+        let _ = prune_backups_in_dir(dir, MAX_BACKUPS_PER_DIR, &protected);
+    }
 }
 
 fn backup(path: &Path, data: &Option<Vec<u8>>) -> Result<Option<PathBuf>> {
@@ -203,7 +399,6 @@ fn backup(path: &Path, data: &Option<Vec<u8>>) -> Result<Option<PathBuf>> {
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
     let (_, path) = temp.keep()?;
-    let _ = prune_backups_in_dir(parent, MAX_BACKUPS_PER_DIR);
     Ok(Some(path))
 }
 
@@ -239,6 +434,20 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
     let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
     ca == cb
+}
+
+pub(crate) fn matching_scope_in<'a>(scopes: &'a [Scope], path: &Path) -> Option<&'a Scope> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    scopes
+        .iter()
+        .filter_map(|scope| {
+            let folder = fs::canonicalize(&scope.folder).unwrap_or_else(|_| scope.folder.clone());
+            target
+                .starts_with(&folder)
+                .then(|| (folder.components().count(), scope))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, scope)| scope)
 }
 
 impl Store {
@@ -351,11 +560,12 @@ impl Store {
                 continue;
             }
             let file = self.expand(path, self.global.parent().unwrap());
+            let settings = ProfileValues::read(&file)?;
             scopes.push(Scope {
                 folder: self.expand(folder, self.global.parent().unwrap()),
-                name: value(&file, "user.name")?,
-                email: value(&file, "user.email")?,
-                auth: value(&file, "github.authMode")?,
+                name: settings.get("user.name").to_owned(),
+                email: settings.get("user.email").to_owned(),
+                auth: settings.get("github.authMode").to_owned(),
                 file,
                 condition: condition.to_owned(),
             });
@@ -364,32 +574,17 @@ impl Store {
     }
 
     pub fn matching_scope(&self, path: &Path) -> Result<Option<Scope>> {
-        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut best: Option<Scope> = None;
-        for scope in self.scopes()? {
-            let folder = fs::canonicalize(&scope.folder).unwrap_or_else(|_| scope.folder.clone());
-            if target.starts_with(&folder) {
-                let replace = best.as_ref().is_none_or(|current| {
-                    let cur_folder = fs::canonicalize(&current.folder)
-                        .unwrap_or_else(|_| current.folder.clone());
-                    folder.components().count() >= cur_folder.components().count()
-                });
-                if replace {
-                    best = Some(scope);
-                }
-            }
-        }
-        Ok(best)
+        Ok(matching_scope_in(&self.scopes()?, path).cloned())
     }
 
     pub fn clean_backups(&self) -> Result<usize> {
         let mut removed = 0;
         if let Some(parent) = self.global.parent() {
-            removed += prune_backups_in_dir(parent, 0)?;
+            removed += prune_backups_in_dir(parent, 0, &HashSet::new())?;
         }
         for scope in self.scopes().unwrap_or_default() {
             if let Some(parent) = scope.file.parent() {
-                removed += prune_backups_in_dir(parent, 0)?;
+                removed += prune_backups_in_dir(parent, 0, &HashSet::new())?;
             }
         }
         Ok(removed)
@@ -399,7 +594,8 @@ impl Store {
         let scopes = self.scopes()?;
         let mut profiles = Vec::with_capacity(scopes.len());
         for scope in scopes {
-            let bytes = read_optional(&scope.file)?.unwrap_or_default();
+            let bytes = fs::read(&scope.file)
+                .with_context(|| format!("Cannot back up profile {}", scope.file.display()))?;
             let config_content = String::from_utf8(bytes)
                 .with_context(|| format!("{} is not valid UTF-8", scope.file.display()))?;
             profiles.push(BackupProfile {
@@ -521,36 +717,13 @@ impl Store {
         for (folder, file, condition, already_registered, after) in resolved {
             let before = read_optional(&file)?;
             if !already_registered {
-                let descendants: Vec<_> = tracked_scopes
-                    .iter()
-                    .filter(|s| {
-                        let s_folder =
-                            fs::canonicalize(&s.folder).unwrap_or_else(|_| s.folder.clone());
-                        s_folder != folder && s_folder.starts_with(&folder)
-                    })
-                    .cloned()
-                    .collect();
-                let key = format!("includeIf.{condition}.path");
-                let next_global = if descendants.is_empty() {
-                    edit(
-                        current_global.as_deref(),
-                        &[(key, Some(file.to_string_lossy().into_owned()))],
-                    )?
-                } else {
-                    let mut global_changes = Vec::new();
-                    for desc in &descendants {
-                        global_changes.push((format!("includeIf.{}.path", desc.condition), None));
-                    }
-                    global_changes.push((key, Some(file.to_string_lossy().into_owned())));
-                    for desc in &descendants {
-                        global_changes.push((
-                            format!("includeIf.{}.path", desc.condition),
-                            Some(desc.file.to_string_lossy().into_owned()),
-                        ));
-                    }
-                    edit(current_global.as_deref(), &global_changes)?
-                };
-                current_global = Some(next_global);
+                current_global = Some(register_scope(
+                    current_global.as_deref(),
+                    &tracked_scopes,
+                    &folder,
+                    &condition,
+                    &file,
+                )?);
                 tracked_scopes.push(Scope {
                     folder: folder.clone(),
                     file: file.clone(),
@@ -608,17 +781,28 @@ impl Store {
             backups.push(path);
         }
 
+        let mut changes = Vec::new();
         for item in &plan.files {
             fs::create_dir_all(&item.folder).with_context(|| {
                 format!("Cannot create profile directory {}", item.folder.display())
             })?;
             if item.before.as_deref() != Some(item.after.as_slice()) {
-                atomic_write(&item.file, &item.after)?;
+                changes.push(FileChange {
+                    path: &item.file,
+                    before: item.before.as_deref(),
+                    after: &item.after,
+                });
             }
         }
         if plan.before_global.as_deref() != Some(plan.after_global.as_slice()) {
-            atomic_write(&self.global, &plan.after_global)?;
+            changes.push(FileChange {
+                path: &self.global,
+                before: plan.before_global.as_deref(),
+                after: &plan.after_global,
+            });
         }
+        write_batch(&changes)?;
+        rotate_backups(&backups);
         Ok(backups)
     }
 
@@ -660,34 +844,13 @@ impl Store {
         let after_global = if existing.is_some() {
             before_global.clone().unwrap_or_default()
         } else {
-            let descendants: Vec<_> = scopes
-                .iter()
-                .filter(|s| {
-                    let s_folder = fs::canonicalize(&s.folder).unwrap_or_else(|_| s.folder.clone());
-                    s_folder != folder && s_folder.starts_with(&folder)
-                })
-                .collect();
-            let key = format!("includeIf.gitdir:{}/.path", folder.display());
-            if descendants.is_empty() {
-                edit(
-                    before_global.as_deref(),
-                    &[(key, Some(file.to_string_lossy().into_owned()))],
-                )?
-            } else {
-                // Reorder so parent scope precedes child scopes, preserving Git override precedence.
-                let mut global_changes = Vec::new();
-                for desc in &descendants {
-                    global_changes.push((format!("includeIf.{}.path", desc.condition), None));
-                }
-                global_changes.push((key, Some(file.to_string_lossy().into_owned())));
-                for desc in &descendants {
-                    global_changes.push((
-                        format!("includeIf.{}.path", desc.condition),
-                        Some(desc.file.to_string_lossy().into_owned()),
-                    ));
-                }
-                edit(before_global.as_deref(), &global_changes)?
-            }
+            register_scope(
+                before_global.as_deref(),
+                &scopes,
+                &folder,
+                &format!("gitdir:{}/", folder.display()),
+                &file,
+            )?
         };
         Ok(Plan {
             folder,
@@ -725,8 +888,9 @@ impl Store {
             read_optional(&self.global)? == before,
             "Configuration changed; reload and retry"
         );
-        let backups = backup(&self.global, &before)?.into_iter().collect();
+        let backups: Vec<_> = backup(&self.global, &before)?.into_iter().collect();
         atomic_write(&self.global, &after)?;
+        rotate_backups(&backups);
         Ok(backups)
     }
 
@@ -769,19 +933,19 @@ impl Store {
                 backups.push(path);
             }
         }
-        atomic_write(&plan.file, &plan.after_profile)?;
-        if let Err(error) = atomic_write(&self.global, &plan.after_global) {
-            let rollback = match &plan.before_profile {
-                Some(data) => atomic_write(&plan.file, data),
-                None => fs::remove_file(&plan.file).map_err(Into::into),
-            };
-            if let Err(rollback) = rollback {
-                bail!(
-                    "Global write failed: {error}; profile rollback failed: {rollback}. Recover from the backups."
-                );
-            }
-            return Err(error).context("Global write failed; profile was restored");
-        }
+        write_batch(&[
+            FileChange {
+                path: &plan.file,
+                before: plan.before_profile.as_deref(),
+                after: &plan.after_profile,
+            },
+            FileChange {
+                path: &self.global,
+                before: plan.before_global.as_deref(),
+                after: &plan.after_global,
+            },
+        ])?;
+        rotate_backups(&backups);
         Ok(backups)
     }
 }
@@ -789,16 +953,17 @@ impl Store {
 fn validate_auth(bytes: &[u8], _home: &Path) -> Result<()> {
     let mut file = NamedTempFile::new()?;
     file.write_all(bytes)?;
-    match value(file.path(), "github.authMode")?.as_str() {
+    let settings = ProfileValues::read(file.path())?;
+    match settings.get("github.authMode") {
         "" => (),
         "personal" => ensure!(
-            !value(file.path(), "github.user")?.is_empty(),
+            !settings.get("github.user").is_empty(),
             "Personal authentication requires a GitHub username"
         ),
         "app" => {
             crate::auth::validate_app_profile(
-                &value(file.path(), "github.appId")?,
-                &value(file.path(), "github.installationId")?,
+                settings.get("github.appId"),
+                settings.get("github.installationId"),
             )?;
         }
         other => bail!("Unsupported authentication mode: {other}"),

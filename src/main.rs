@@ -27,6 +27,13 @@ enum AuthMode {
     App,
 }
 
+#[derive(Clone, ValueEnum)]
+enum Signing {
+    True,
+    False,
+    Inherit,
+}
+
 #[derive(Args)]
 struct SetArgs {
     folder: PathBuf,
@@ -36,8 +43,9 @@ struct SetArgs {
     email: Option<String>,
     #[arg(long)]
     signing_key: Option<String>,
-    #[arg(long)]
-    gpg_sign: Option<bool>,
+    /// Enable or disable commit signing, or remove the folder override
+    #[arg(long, value_enum)]
+    gpg_sign: Option<Signing>,
     #[arg(long)]
     ssh_key: Option<PathBuf>,
     #[arg(long)]
@@ -74,6 +82,11 @@ enum Action {
     Remove { folder: PathBuf },
     /// Show the effective configuration and its origins for a repository or folder
     Inspect { repository: PathBuf },
+    /// Diagnose identity, signing, GitHub configuration and launcher conflicts offline
+    Doctor {
+        #[arg(default_value = ".")]
+        repository: PathBuf,
+    },
     /// Save all folder profiles and their configurations to a portable backup file (.json)
     #[command(visible_alias = "export")]
     Backup {
@@ -136,9 +149,9 @@ fn run() -> Result<()> {
         std::process::exit(auth::run_gh(&std::env::args().skip(1).collect::<Vec<_>>())?);
     }
     let cli = Cli::parse();
-    let override_config = cli.config.clone();
+    let has_override = cli.config.is_some() || std::env::var_os("GIT_CONFIG_GLOBAL").is_some();
     let store = Store::discover(cli.config)?;
-    let override_config = override_config.map(|_| store.global.clone());
+    let override_config = has_override.then_some(store.global.as_path());
     match cli.command.unwrap_or(Action::Gui) {
         Action::Gui => {
             #[cfg(feature = "desktop")]
@@ -208,7 +221,12 @@ fn run() -> Result<()> {
                 }
             }
             if let Some(sign) = gpg_sign {
-                changes.push(("commit.gpgSign".into(), sign.then(|| "true".to_owned())));
+                let value = match sign {
+                    Signing::True => Some("true".into()),
+                    Signing::False => Some("false".into()),
+                    Signing::Inherit => None,
+                };
+                changes.push(("commit.gpgSign".into(), value));
             }
             if let Some(ssh) = ssh_key {
                 let s = ssh.to_string_lossy();
@@ -255,13 +273,11 @@ fn run() -> Result<()> {
                 backups.len()
             );
         }
+        Action::Doctor { repository } => {
+            bipolar::doctor::run(&store, &repository, override_config)?;
+        }
         Action::Inspect { repository } => {
-            let is_git_repo = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repository)
-                .args(["rev-parse", "--git-dir"])
-                .output()
-                .is_ok_and(|o| o.status.success());
+            let is_git_repo = bipolar::config::is_repository(&repository, override_config)?;
             let mut command = std::process::Command::new("git");
             command.arg("-C").arg(&repository).args([
                 "config",
@@ -319,7 +335,7 @@ fn run() -> Result<()> {
             }
         }
         Action::Gh { args } => {
-            std::process::exit(auth::run_gh_with_config(&args, override_config.as_deref())?);
+            std::process::exit(auth::run_gh_with_config(&args, override_config)?);
         }
         Action::InstallGh { bin_dir, replace } => {
             let dir = bin_dir.unwrap_or_else(|| store.home.join(".local/bin"));

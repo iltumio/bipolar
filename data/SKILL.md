@@ -18,13 +18,16 @@ bipolar list --json
 
 # Check which settings and origins apply to a specific repository or folder
 bipolar inspect /path/to/repo-or-folder
+
+# Check identity, signing, launcher and include conflicts locally, without requesting tokens
+bipolar doctor /path/to/repo-or-folder
 ```
 
 Note: `bipolar inspect` works both inside initialized Git repositories and inside plain directories covered by a registered folder scope.
 
 ## 2. Create or Update a Folder Profile (`bipolar set`)
 
-Always preview changes first with `--dry-run` when modifying an existing profile or when unsure of the diff, then run without `--dry-run` to apply atomically (backups are created automatically).
+Always preview changes first with `--dry-run` when modifying an existing profile or when unsure of the diff, then run without `--dry-run` to apply the changes with automatic backups.
 
 ### Basic Git Identity (Author Name & Email)
 
@@ -46,6 +49,8 @@ bipolar set ~/work \
   --set gpg.format=ssh \
   --ssh-key ~/.ssh/id_ed25519_work
 ```
+
+Use `--gpg-sign false` to explicitly disable signing in a folder, or `--gpg-sign inherit` to remove its override. Omitting the flag preserves the current setting.
 
 ### GitHub Authentication Modes (`--auth`)
 

@@ -379,22 +379,24 @@ printf ghu_synthetic
 
 #[test]
 fn app_shim_fails_closed_and_redacts_helper_output() {
-    for action in ["token"] {
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$HOME/calls\"\nif [ \"$1\" = {action} ]; then\n echo sensitive-helper-output\n echo sensitive-helper-error >&2\n exit 1\nfi\n"
-        );
-        let (temp, mut command) = app_shim_fixture(&script);
-        let output = command.output().unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("zyphe-gh-auth start"));
-        assert!(error.contains("zyphe-gh-auth finish"));
-        assert!(!error.contains("sensitive-helper"));
-        assert!(!error.contains("ghs_"));
-        let calls = fs::read_to_string(temp.path().join("calls")).unwrap();
-        assert_eq!(calls, "token\n");
-    }
+    let (temp, mut command) = app_shim_fixture(
+        r#"#!/bin/sh
+printf '%s\n' "$1" >> "$HOME/calls"
+echo sensitive-helper-output
+echo sensitive-helper-error >&2
+exit 1
+"#,
+    );
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("zyphe-gh-auth start"));
+    assert!(error.contains("zyphe-gh-auth finish"));
+    assert!(!error.contains("sensitive-helper"));
+    assert!(!error.contains("ghs_"));
+    let calls = fs::read_to_string(temp.path().join("calls")).unwrap();
+    assert_eq!(calls, "token\n");
 }
 
 #[test]
@@ -442,4 +444,229 @@ fn app_shim_rejects_non_user_tokens_without_exposing_them() {
         assert!(error.contains("zyphe-gh-auth start"));
         assert!(!error.contains("synthetic"));
     }
+}
+
+#[test]
+fn worktree_uses_git_directory_auth_even_when_only_checkout_has_a_profile() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .env("HOME", root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", root.join("global"))
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q", "main"]);
+    git(&[
+        "-C",
+        "main",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@example.org",
+        "commit",
+        "-qm",
+        "Initial",
+        "--allow-empty",
+    ]);
+    git(&[
+        "-C",
+        "main",
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "topic",
+        "../work/checkout",
+    ]);
+    fs::write(
+        root.join("global"),
+        "[includeIf \"gitdir:~/work/\"]\npath = profile\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("profile"),
+        "[github]\nauthMode = app\nappId = 5382086\ninstallationId = 173056379\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("gh-config")).unwrap();
+    fs::write(
+        root.join("gh-config/config.yml"),
+        "aliases:\n  local-test: '!echo local-only'\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bipolar"));
+    cmd.env("HOME", root)
+        .env("GH_CONFIG_DIR", root.join("gh-config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .arg("--config")
+        .arg(root.join("global"))
+        .args(["gh", "--", "local-test"]);
+    let outside = cmd.current_dir(root.join("work")).output().unwrap();
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("zyphe-gh-auth start"));
+    let inside = cmd
+        .current_dir(root.join("work/checkout"))
+        .output()
+        .unwrap();
+    assert!(
+        inside.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inside.stderr)
+    );
+    assert_eq!(inside.stdout, b"local-only\n");
+}
+
+#[test]
+fn signing_can_override_or_inherit_global_true() {
+    let temp = TempDir::new().unwrap();
+    let global = temp.path().join("global");
+    let folder = temp.path().join("repo");
+    fs::write(&global, "[commit]\ngpgSign = true\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&folder)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (flag, expected) in [("false", "false"), ("inherit", "true"), ("true", "true")] {
+        let output = cli(
+            &global,
+            &["set", folder.to_str().unwrap(), "--gpg-sign", flag],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let effective = Command::new("git")
+            .current_dir(&folder)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .args(["config", "--get", "commit.gpgSign"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(effective.stdout).unwrap().trim(),
+            expected
+        );
+        if flag == "inherit" {
+            assert!(
+                !fs::read_to_string(folder.join(".gitconfig"))
+                    .unwrap()
+                    .contains("gpgSign")
+            );
+        }
+    }
+}
+
+#[test]
+fn doctor_reports_local_overrides_and_conflicts_without_reading_credentials() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let repo = root.join("work");
+    let global = root.join("global");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        &global,
+        "[user]\nname = Global\n[includeIf \"gitdir:~/work/\"]\npath = profile\npath = missing\n",
+    )
+    .unwrap();
+    fs::write(root.join("profile"), "[user]\nname = Team\nemail = team@example.org\n[github]\nauthMode = personal\nuser = team-login\ntoken = secret-value\n[commit]\ngpgSign = yes\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "--local", "user.name", "Local"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir_all(root.join(".local/bin")).unwrap();
+    fs::write(root.join(".local/bin/gh"), "other launcher").unwrap();
+    let before = fs::read(&global).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bipolar"))
+        .env("HOME", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GH_TOKEN", "secret-environment")
+        .arg("--config")
+        .arg(&global)
+        .arg("doctor")
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "Local <team@example.org>",
+        "personal",
+        "team-login",
+        "Signing: enabled",
+        "Multiple includes",
+        "Missing profile",
+        "Shim: conflict",
+    ] {
+        assert!(
+            report.contains(expected),
+            "{expected} missing from {report}"
+        );
+    }
+    assert!(!report.contains("secret-"));
+    assert_eq!(fs::read(global).unwrap(), before);
+    assert!(!root.join("global.bipolar-lock").exists());
+}
+
+#[test]
+fn doctor_defaults_to_the_current_folder_and_never_runs_the_app_helper() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let folder = root.join("work");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(root.join(".local/bin")).unwrap();
+    let helper = root.join(".local/bin/zyphe-gh-auth");
+    fs::write(&helper, "#!/bin/sh\ntouch \"$HOME/called\"\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        root.join(".gitconfig"),
+        "[includeIf \"gitdir:~/work/\"]\npath = profile\n",
+    )
+    .unwrap();
+    fs::write(root.join("profile"), "[user]\nname = Team\nemail = team@example.org\n[github]\nauthMode = app\nappId = 5382086\ninstallationId = 173056379\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bipolar"))
+        .env("HOME", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join(".gitconfig"))
+        .current_dir(folder)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("Team <team@example.org>"));
+    assert!(report.contains("GitHub: app"));
+    assert!(!root.join("called").exists());
 }
